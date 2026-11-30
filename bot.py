@@ -117,12 +117,11 @@ def ask_hsin(user_name: str, message: str, previous_context: str = None) -> str:
             prompt = f"Your previous message was:\n{previous_context}\n\nUser ({user_name}) replied: {message}"
 
         response = ai_client.models.generate_content(
-            model="gemini-3.5-flash",
+            model="gemini-3.5-flash-lite",  # Faster for short chat replies
             contents=prompt,
             config=genai.types.GenerateContentConfig(
                 system_instruction=HSIN_SYSTEM_PROMPT,
-                temperature=0.9,
-                max_output_tokens=150
+                temperature=0.9
             )
         )
         return response.text.strip() if response and response.text else "🌙 *tilts head*... Say that again?"
