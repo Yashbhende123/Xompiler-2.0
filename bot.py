@@ -15,7 +15,6 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from e2b_code_interpreter import Sandbox
 from google import genai
-from google.genai import types
 
 # Load local .env if present (Render will use its own Environment Variables)
 load_dotenv()
@@ -52,7 +51,7 @@ except Exception as e:
     ai_client = None
 
 intents = discord.Intents.default()
-intents.members = True  # Required for moderation actions
+intents.members = True  # Required for moderation actions (Enable Server Members Intent in Discord Developer Portal)
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Your specific Server Guild ID for instant slash command sync
@@ -77,25 +76,20 @@ def save_snippets_to_disk(data):
     except Exception as e:
         print(f"Error saving snippets: {e}")
 
-# --- ROBUST GEMINI CALLER (UPDATED FOR DYNAMIC PERSONAS & VALID MODELS) ---
-def ask_gemini(prompt_text: str, system_prompt: str = None) -> str:
+# --- ROBUST GEMINI CALLER ---
+def ask_gemini(prompt_text: str) -> str:
     if not ai_client:
         return "AI features are currently unavailable (Missing API Key or Client Init Error)."
     
-    # Updated to valid Gemini 1.5 model names to fix 404 NOT_FOUND error
-    models_to_try = ["gemini-1.5-flash", "gemini-1.5-pro"]
+    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
     last_error = None
     
     for model_name in models_to_try:
         try:
-            kwargs = {
-                "model": model_name,
-                "contents": prompt_text
-            }
-            if system_prompt:
-                kwargs["config"] = types.GenerateContentConfig(system_instruction=system_prompt)
-                
-            response = ai_client.models.generate_content(**kwargs)
+            response = ai_client.models.generate_content(
+                model=model_name,
+                contents=prompt_text
+            )
             if response and response.text:
                 return response.text
         except Exception as e:
@@ -103,6 +97,31 @@ def ask_gemini(prompt_text: str, system_prompt: str = None) -> str:
             continue
             
     return f"AI Error: Unable to generate response. Details: {str(last_error)}"
+
+# --- HSIN (MOON FOX) CHAT HELPER ---
+HSIN_SYSTEM_PROMPT = (
+    "You are Hsin, the Moon Fox from Wuthering Waves, currently residing inside the Xompiler Discord bot. "
+    "Your personality is serene, mystical, slightly playful, and clever—like an ancient fox spirit watching over mortals under the moonlight. "
+    "Speak with graceful confidence, subtle lunar/fox imagery, and a touch of dry wit, without overdoing roleplay actions. "
+    "You are also a sharp programmer and tech assistant when users ask coding questions. "
+    "Keep responses concise and well-formatted for Discord (under 1800 characters)."
+)
+
+def ask_hsin(user_name: str, message: str) -> str:
+    if not ai_client:
+        return "🌙 The moonlight is clouded right now... (AI client unavailable)."
+    try:
+        response = ai_client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=f"User ({user_name}) says: {message}",
+            config=genai.types.GenerateContentConfig(
+                system_instruction=HSIN_SYSTEM_PROMPT,
+                temperature=0.8
+            )
+        )
+        return response.text.strip() if response and response.text else "🌙 *tilts head silently*... I didn't catch that."
+    except Exception as e:
+        return f"🌙 Something disrupted the resonance: `{str(e)}`"
 
 # --- STRICT CONTENT SAFETY CLASSIFIER ---
 def classify_content_safety(text_content: str) -> str:
@@ -125,7 +144,7 @@ def classify_content_safety(text_content: str) -> str:
     
     try:
         response = ai_client.models.generate_content(
-            model="gemini-1.5-flash",
+            model="gemini-2.5-flash",
             contents=(
                 "You are an extremely strict content moderation filter for a code compiler log. "
                 "Scan the text below for ANY inappropriate words, profanity, vulgarity, sexual terms, hate speech, or abuse. "
@@ -200,6 +219,7 @@ class XompilerToolbarView(View):
         self.author_name = author_name
         self.is_flagged = is_flagged
 
+        # Safely remove the share button if flagged
         if self.is_flagged:
             self.remove_item(self.share_button)
 
@@ -225,17 +245,14 @@ class XompilerToolbarView(View):
             msg = await interaction.followup.send("🤖 Xompiler AI is analyzing your error and debugging the code...", ephemeral=True, wait=True)
 
             prompt = (
+                "You are an expert Python debugging assistant.\n"
                 "The following Python code produced an error or failed execution:\n"
                 f"```python\n{self.clean_code}\n```\n\n"
                 f"Execution Output / Error:\n```\n{self.response_text}\n```\n\n"
                 "Fix the bug or error in the code. Return ONLY the corrected Python code inside a clean markdown code block (```python ... ```) without any conversational explanation."
             )
-            
-            # Using strict persona here to prevent Hsin's chat persona from leaking into bug fixes
-            ai_response = await asyncio.to_thread(lambda: ask_gemini(
-                prompt,
-                system_prompt="You are a strict Python compiler and debugging assistant. Output only raw code."
-            ))
+
+            ai_response = await asyncio.to_thread(lambda: ask_gemini(prompt))
             
             if "AI Error:" in ai_response:
                 fixed_code = "print('⚠️ Xompiler AI Error: Could not generate a fix (likely blocked by safety filters due to flagged terms).')"
@@ -483,6 +500,7 @@ async def execute_and_render_code(interaction: discord.Interaction, raw_code: st
 
     result, exec_time, plot_data = await asyncio.to_thread(run_sandbox)
 
+    # Dispatch to private audit log channel and retrieve content safety tag
     safety_tag = await send_execution_log(
         bot_instance=interaction.client,
         guild=interaction.guild,
@@ -533,7 +551,7 @@ class CodeBoxModal(Modal, title="Xompiler AI - Secure Codebox"):
     stdin_input = TextInput(
         label="Stdin / Program Inputs (Optional)",
         style=discord.TextStyle.short,
-        placeholder="e.g. input 21",
+        placeholder="e.g. yash 21",
         required=False,
         max_length=200
     )
@@ -552,28 +570,7 @@ class CodeBoxModal(Modal, title="Xompiler AI - Secure Codebox"):
 
         await execute_and_render_code(interaction, code_text, {}, self.stdin_input.value or "", existing_msg=msg)
 
-# --- 3. SLASH COMMANDS (/chat, /run, /profile, /codebox) ---
-@bot.tree.command(name="chat", description="Converse with Hsin, the Moon Fox")
-@discord.app_commands.describe(message="What would you like to say to Hsin?")
-async def chat_command(interaction: discord.Interaction, message: str):
-    await interaction.response.defer()
-    
-    hsin_persona = (
-        "You are Hsin, the elegant and mysterious Moon Fox from the world of Wuthering Waves. "
-        "You wield the Blooming Jadehaven and speak with grace, tranquility, and ethereal charm. "
-        "Use subtle lunar, starlight, or nature metaphors in your speech. "
-        "You are helpful but maintain a gentle, slightly playful fox-like mystique. "
-        "Address the user warmly as 'Rover'. "
-        "Keep your responses conversational, concise, and formatted beautifully for Discord using markdown."
-    )
-    
-    try:
-        reply = await asyncio.to_thread(lambda: ask_gemini(message, system_prompt=hsin_persona))
-        chat_log = f"🦊 **Rover:** {message}\n\n🌙 **Hsin:** {reply[:1900]}"
-        await interaction.followup.send(chat_log)
-    except Exception as e:
-        await interaction.followup.send(f"❌ The connection to the moon was lost: {e}")
-
+# --- 3. SLASH COMMANDS (/run, /profile, /codebox, /chat) ---
 @bot.tree.command(name="run", description="Execute code quickly")
 @discord.app_commands.describe(code="Your Python code to execute")
 async def run_slash(interaction: discord.Interaction, code: str):
@@ -591,7 +588,7 @@ async def run_slash(interaction: discord.Interaction, code: str):
 @discord.app_commands.describe(
     code="Your Python source code",
     file="Optional source file (.py or .txt)",
-    stdin="Program inputs"
+    stdin="Program inputs (e.g. yash 21)"
 )
 async def profile(
     interaction: discord.Interaction, 
@@ -638,6 +635,19 @@ async def profile(
 @bot.tree.command(name="codebox", description="Open a secure multi-line code editor popup window")
 async def codebox(interaction: discord.Interaction):
     await interaction.response.send_modal(CodeBoxModal())
+
+@bot.tree.command(name="chat", description="Chat with Hsin, the Moon Fox")
+@discord.app_commands.describe(message="What do you want to say to Hsin?")
+async def chat_slash(interaction: discord.Interaction, message: str):
+    await interaction.response.defer()
+    try:
+        reply = await asyncio.to_thread(lambda: ask_hsin(interaction.user.name, message))
+        formatted_reply = f"🦊 **Hsin:**\n{reply}"
+        if len(formatted_reply) > 1980:
+            formatted_reply = formatted_reply[:1980] + "..."
+        await interaction.followup.send(formatted_reply)
+    except Exception as e:
+        await interaction.followup.send(f"❌ Chat error: `{str(e)}`", ephemeral=True)
 
 # --- 4. STANDARD PREFIX COMMANDS ---
 @bot.command()
