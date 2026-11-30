@@ -51,7 +51,8 @@ except Exception as e:
     ai_client = None
 
 intents = discord.Intents.default()
-intents.members = True  # Required for moderation actions (Enable Server Members Intent in Discord Developer Portal)
+intents.members = True          # Enable Server Members Intent in Discord Developer Portal
+intents.message_content = True  # Enable Message Content Intent in Discord Developer Portal
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Your specific Server Guild ID for instant slash command sync
@@ -107,13 +108,17 @@ HSIN_SYSTEM_PROMPT = (
     "Keep responses concise and well-formatted for Discord (under 1800 characters)."
 )
 
-def ask_hsin(user_name: str, message: str) -> str:
+def ask_hsin(user_name: str, message: str, previous_context: str = None) -> str:
     if not ai_client:
         return "🌙 The moonlight is clouded right now... (AI client unavailable)."
     try:
+        prompt = f"User ({user_name}) says: {message}"
+        if previous_context:
+            prompt = f"Your previous message was:\n{previous_context}\n\nUser ({user_name}) replied: {message}"
+
         response = ai_client.models.generate_content(
             model="gemini-3.5-flash",
-            contents=f"User ({user_name}) says: {message}",
+            contents=prompt,
             config=genai.types.GenerateContentConfig(
                 system_instruction=HSIN_SYSTEM_PROMPT,
                 temperature=0.8
@@ -122,6 +127,32 @@ def ask_hsin(user_name: str, message: str) -> str:
         return response.text.strip() if response and response.text else "🌙 *tilts head silently*... I didn't catch that."
     except Exception as e:
         return f"🌙 Something disrupted the resonance: `{str(e)}`"
+
+# --- AUTO-REPLY WHEN SOMEONE REPLIES TO HSIN ---
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+
+    if message.reference and message.reference.message_id:
+        try:
+            replied_msg = message.reference.resolved
+            if not isinstance(replied_msg, discord.Message):
+                replied_msg = await message.channel.fetch_message(message.reference.message_id)
+
+            if replied_msg.author.id == bot.user.id and "🦊 **Hsin:**" in replied_msg.content:
+                async with message.channel.typing():
+                    reply = await asyncio.to_thread(
+                        lambda: ask_hsin(message.author.name, message.content, replied_msg.content)
+                    )
+                    formatted_reply = f"🦊 **Hsin:**\n{reply}"
+                    if len(formatted_reply) > 1980:
+                        formatted_reply = formatted_reply[:1980] + "..."
+                    await message.reply(formatted_reply, mention_author=False)
+        except Exception as e:
+            print(f"⚠️ Hsin reply handler error: {e}")
+
+    await bot.process_commands(message)
 
 # --- STRICT CONTENT SAFETY CLASSIFIER ---
 def classify_content_safety(text_content: str) -> str:
