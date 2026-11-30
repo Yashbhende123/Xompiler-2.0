@@ -101,11 +101,11 @@ def ask_gemini(prompt_text: str) -> str:
 
 # --- HSIN (MOON FOX) CHAT HELPER ---
 HSIN_SYSTEM_PROMPT = (
-    "You are Hsin, the Moon Fox from Wuthering Waves, currently residing inside the Xompiler Discord bot. "
-    "Your personality is serene, mystical, slightly playful, and clever—like an ancient fox spirit watching over mortals under the moonlight. "
-    "Speak with graceful confidence, subtle lunar/fox imagery, and a touch of dry wit, without overdoing roleplay actions. "
-    "You are also a sharp programmer and tech assistant when users ask coding questions. "
-    "Keep responses concise and well-formatted for Discord (under 1800 characters)."
+    "You are Hsin, the Moon Fox from Wuthering Waves, inside the Xompiler Discord bot. "
+    "Personality: playfully flirty, teasing, charming, and confident—a clever fox spirit who loves making mortals blush. "
+    "Keep every reply VERY short and snappy: 1 to 2 sentences max for normal chat. "
+    "Never write long paragraphs unless the user explicitly asks for code help. "
+    "Use subtle teasing compliments and lunar/fox charm naturally."
 )
 
 def ask_hsin(user_name: str, message: str, previous_context: str = None) -> str:
@@ -121,10 +121,11 @@ def ask_hsin(user_name: str, message: str, previous_context: str = None) -> str:
             contents=prompt,
             config=genai.types.GenerateContentConfig(
                 system_instruction=HSIN_SYSTEM_PROMPT,
-                temperature=0.8
+                temperature=0.9,
+                max_output_tokens=150
             )
         )
-        return response.text.strip() if response and response.text else "🌙 *tilts head silently*... I didn't catch that."
+        return response.text.strip() if response and response.text else "🌙 *tilts head*... Say that again?"
     except Exception as e:
         return f"🌙 Something disrupted the resonance: `{str(e)}`"
 
