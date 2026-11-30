@@ -81,7 +81,7 @@ def ask_gemini(prompt_text: str) -> str:
     if not ai_client:
         return "AI features are currently unavailable (Missing API Key or Client Init Error)."
     
-    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    models_to_try = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
     last_error = None
     
     for model_name in models_to_try:
@@ -112,7 +112,7 @@ def ask_hsin(user_name: str, message: str) -> str:
         return "🌙 The moonlight is clouded right now... (AI client unavailable)."
     try:
         response = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash",
             contents=f"User ({user_name}) says: {message}",
             config=genai.types.GenerateContentConfig(
                 system_instruction=HSIN_SYSTEM_PROMPT,
@@ -144,7 +144,7 @@ def classify_content_safety(text_content: str) -> str:
     
     try:
         response = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
+            model="gemini-3.5-flash",
             contents=(
                 "You are an extremely strict content moderation filter for a code compiler log. "
                 "Scan the text below for ANY inappropriate words, profanity, vulgarity, sexual terms, hate speech, or abuse. "
