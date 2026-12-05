@@ -705,39 +705,32 @@ async def execute_and_render_code(
         except Exception:
             pass
 
-# --- INTERACTIVE MULTI-LINE CODEBOX MODAL ---
-class CodeBoxModal(Modal, title="Xompiler AI - Secure Codebox"):
-    language_input = TextInput(
-        label="Language (python, javascript, c, cpp, bash, sql)",
-        style=discord.TextStyle.short,
-        default="python",
-        required=False,
-        max_length=20
-    )
-    code_input = TextInput(
-        label="Source Code",
-        style=discord.TextStyle.paragraph,
-        placeholder="print('Hello, Xompiler!')",
-        required=True,
-        max_length=2000
-    )
-    stdin_input = TextInput(
-        label="Stdin / Program Inputs (Optional)",
-        style=discord.TextStyle.short,
-        placeholder="e.g. yash 21",
-        required=False,
-        max_length=200
-    )
+# --- INTERACTIVE MULTI-LINE CODEBOX MODAL + LANGUAGE SELECTOR ---
+class CodeBoxModal(Modal):
+    def __init__(self, language: str = "python"):
+        self.language = normalize_language(language)
+        label_name = LANG_CONFIG[self.language]["label"]
+        super().__init__(title=f"Xompiler - {label_name} Codebox")
+
+        self.code_input = TextInput(
+            label=f"{label_name} Source Code",
+            style=discord.TextStyle.paragraph,
+            placeholder=f"Enter your {label_name} code here...",
+            required=True,
+            max_length=2000,
+        )
+        self.stdin_input = TextInput(
+            label="Stdin / Program Inputs (Optional)",
+            style=discord.TextStyle.short,
+            placeholder="e.g. yash 21",
+            required=False,
+            max_length=200,
+        )
+        self.add_item(self.code_input)
+        self.add_item(self.stdin_input)
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        lang = normalize_language(self.language_input.value)
-        msg = await interaction.followup.send(
-            f"⏱️ Initializing secure sandbox for **{LANG_CONFIG[lang]['label']}**...",
-            ephemeral=True,
-            wait=True
-        )
-
         code_text = self.code_input.value.strip()
         if code_text.startswith("```"):
             lines = code_text.splitlines()
@@ -750,46 +743,47 @@ class CodeBoxModal(Modal, title="Xompiler AI - Secure Codebox"):
             code_text,
             {},
             self.stdin_input.value or "",
-            existing_msg=msg,
-            language=lang,
+            existing_msg=None,
+            language=self.language,
         )
 
-# --- 3. SLASH COMMANDS (/run, /profile, /codebox, /chat) ---
-@bot.tree.command(name="run", description="Execute code quickly across multiple languages")
-@discord.app_commands.describe(
-    code="Your source code to execute",
-    language="Programming language (defaults to Python)",
-    stdin="Optional program inputs"
-)
-@discord.app_commands.choices(language=[
-    discord.app_commands.Choice(name=v["label"], value=k)
-    for k, v in LANG_CONFIG.items()
-])
-async def run_slash(
-    interaction: discord.Interaction,
-    code: str,
-    language: discord.app_commands.Choice[str] = None,
-    stdin: str = None,
-):
-    lang = normalize_language(language.value if language else "python")
+
+class LanguageSelectView(View):
+    def __init__(self, default_language: str = "python"):
+        super().__init__(timeout=180)
+        self.selected_language = normalize_language(default_language)
+
+        options = [
+            discord.SelectOption(
+                label=cfg["label"],
+                value=key,
+                default=(key == self.selected_language),
+            )
+            for key, cfg in LANG_CONFIG.items()
+        ]
+
+        select = discord.ui.Select(
+            placeholder="Select a programming language...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            custom_id="codebox_language_select",
+        )
+        select.callback = self.on_select_language
+        self.add_item(select)
+
+    async def on_select_language(self, interaction: discord.Interaction):
+        self.selected_language = normalize_language(interaction.data["values"][0])
+        await interaction.response.send_modal(CodeBoxModal(language=self.selected_language))
+
+# --- 3. SLASH COMMANDS (/codebox, /profile, /chat) ---
+@bot.tree.command(name="codebox", description="Select a language and open the secure code editor")
+async def codebox(interaction: discord.Interaction):
+    view = LanguageSelectView(default_language="python")
     await interaction.response.send_message(
-        f"⏱️ Initializing secure sandbox for **{LANG_CONFIG[lang]['label']}**...",
-        ephemeral=True
-    )
-    msg = await interaction.original_response()
-    code_text = code.strip()
-    if code_text.startswith("```"):
-        lines = code_text.splitlines()
-        if len(lines) >= 2:
-            lines = lines[1:-1] if lines[-1].startswith("```") else lines[1:]
-            code_text = "\n".join(lines)
-    await execute_and_render_code(
-        interaction,
-        code_text,
-        {},
-        stdin or "",
-        existing_msg=msg,
-        language=lang,
+        "🧰 **Xompiler Codebox:** Choose a programming language below to open the code editor:",
+        view=view,
+        ephemeral=True,
     )
 
 @bot.tree.command(name="profile", description="Privately execute code with multi-file and guardrails")
@@ -839,10 +833,6 @@ async def profile(
 
     except Exception as e:
         await interaction.followup.send(f"❌ Critical execution error: `{str(e)}`", ephemeral=True)
-
-@bot.tree.command(name="codebox", description="Open a secure multi-line code editor popup window")
-async def codebox(interaction: discord.Interaction):
-    await interaction.response.send_modal(CodeBoxModal())
 
 @bot.tree.command(name="chat", description="Chat with Hsin, the Moon Fox")
 @discord.app_commands.describe(message="What do you want to say to Hsin?")
