@@ -16,14 +16,17 @@ from discord.ext import commands
 from dotenv import load_dotenv
 from e2b_code_interpreter import Sandbox
 from google import genai
+from supabase import create_client, Client
 
 # Load local .env if present (Render will use its own Environment Variables)
 load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 E2B_API_KEY = os.getenv("E2B_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+SUPABASE_URL = os.getenv("SUPABASE_URL")
+SUPABASE_KEY = os.getenv("SUPABASE_KEY")
 
-# --- CONFIGURE YOUR PRIVATE LOG CHANNEL ID HERE ---
+# --- CONFIGURE YOUR DEFAULT FALLBACK LOG CHANNEL ID HERE ---
 LOG_CHANNEL_ID = 1566318931864715395
 
 # --- LANGUAGE CONFIGURATION ---
@@ -53,7 +56,404 @@ def normalize_language(lang: str) -> str:
     resolved = aliases.get(cleaned, cleaned)
     return resolved if resolved in LANG_CONFIG else "python"
 
-# --- 1. KEEP-ALIVE WEB SERVER FOR RENDER ---
+# --- SUPABASE CLIENT & PER-GUILD CONFIG CACHE ---
+try:
+    supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY) if (SUPABASE_URL and SUPABASE_KEY) else None
+except Exception as e:
+    print(f"⚠️ Warning: Supabase Client initialization failed: {e}")
+    supabase = None
+
+_guild_cache = {}
+_CACHE_TTL = 30  # seconds
+
+def get_guild_config(guild_id: int = None) -> dict:
+    defaults = {
+        "guild_id": str(guild_id) if guild_id else "",
+        "log_channel_id": str(LOG_CHANNEL_ID) if LOG_CHANNEL_ID else None,
+        "hsin_chat_enabled": True,
+        "public_share_enabled": True,
+        "default_language": "python",
+    }
+    if not supabase or not guild_id:
+        return defaults
+
+    now = time.time()
+    cached = _guild_cache.get(guild_id)
+    if cached and (now - cached["ts"]) < _CACHE_TTL:
+        return cached["data"]
+
+    try:
+        res = supabase.table("guild_settings").select("*").eq("guild_id", str(guild_id)).execute()
+        if res.data:
+            row = res.data[0]
+            merged = {
+                **defaults,
+                **row,
+                "log_channel_id": row.get("log_channel_id") or defaults["log_channel_id"],
+                "hsin_chat_enabled": row.get("hsin_chat_enabled", True) is not False,
+                "public_share_enabled": row.get("public_share_enabled", True) is not False,
+                "default_language": normalize_language(row.get("default_language", "python")),
+            }
+            _guild_cache[guild_id] = {"ts": now, "data": merged}
+            return merged
+    except Exception as e:
+        print(f"⚠️ Supabase guild_settings fetch error: {e}")
+
+    _guild_cache[guild_id] = {"ts": now, "data": defaults}
+    return defaults
+
+DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Xompiler — Server Dashboard</title>
+  <style>
+    :root {
+      --bg: #0c0f17;
+      --panel: #141926;
+      --panel-2: #1b2234;
+      --border: #28324a;
+      --text: #eef2ff;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-hover: #4f46e5;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 28px 18px;
+    }
+    .container { max-width: 780px; margin: 0 auto; }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 22px;
+    }
+    .badge {
+      background: rgba(99, 102, 241, 0.16);
+      color: #a5b4fc;
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    h1 { font-size: 22px; font-weight: 700; }
+    .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      margin-bottom: 18px;
+    }
+    .card-title { font-size: 15px; font-weight: 600; margin-bottom: 14px; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px;
+    }
+    label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+    input, select {
+      width: 100%;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 14px;
+      outline: none;
+    }
+    input:focus, select:focus { border-color: var(--accent); }
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      padding: 12px 14px;
+      border-radius: 10px;
+      margin-top: 12px;
+    }
+    .toggle-label strong { display: block; font-size: 14px; }
+    .toggle-label span { display: block; font-size: 12px; color: var(--muted); }
+    input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+    button {
+      border: none;
+      border-radius: 10px;
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.15s ease;
+    }
+    .btn-primary { background: var(--accent); color: white; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-secondary {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .status { margin-top: 14px; font-size: 13px; min-height: 20px; color: var(--muted); }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+    .status.warn { color: var(--warn); }
+    .servers-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .chip {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .chip:hover { border-color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div>
+        <h1>⚡ Xompiler Dashboard</h1>
+        <div class="subtitle">Configure per-server execution, logging, and Hsin chat in Supabase</div>
+      </div>
+      <span class="badge">Xompiler Config</span>
+    </div>
+
+    <div class="card">
+      <div class="card-title">1. Supabase Connection</div>
+      <div class="grid-2">
+        <div>
+          <label for="sbUrl">Supabase Project URL</label>
+          <input id="sbUrl" type="text" placeholder="https://xxxx.supabase.co" />
+        </div>
+        <div>
+          <label for="sbKey">Supabase Key</label>
+          <input id="sbKey" type="password" placeholder="Paste key..." />
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn-secondary" id="connectBtn">Load Configured Servers</button>
+      </div>
+      <div id="serversList" class="servers-list"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">2. Server Settings (guild_settings)</div>
+      <div class="grid-2">
+        <div>
+          <label for="guildId">Discord Server (Guild) ID</label>
+          <input id="guildId" type="text" placeholder="1555987168470499370" />
+        </div>
+        <div>
+          <label for="guildName">Server Name (Optional)</label>
+          <input id="guildName" type="text" placeholder="My Dev Server" />
+        </div>
+        <div>
+          <label for="logChannelId">Private Audit Log Channel ID</label>
+          <input id="logChannelId" type="text" placeholder="1566318931864715395" />
+        </div>
+        <div>
+          <label for="defaultLang">Default Codebox Language</label>
+          <select id="defaultLang">
+            <option value="python">Python</option>
+            <option value="javascript">JavaScript</option>
+            <option value="c">C</option>
+            <option value="cpp">C++</option>
+            <option value="bash">Bash</option>
+            <option value="sql">SQL (SQLite)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-label">
+          <strong>🦊 Hsin (/chat & Replies)</strong>
+          <span>Allow Hsin the Moon Fox to respond in this server</span>
+        </div>
+        <input id="hsinEnabled" type="checkbox" checked />
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-label">
+          <strong>🌍 Share Publicly Button</strong>
+          <span>Allow users to post private execution output publicly</span>
+        </div>
+        <input id="shareEnabled" type="checkbox" checked />
+      </div>
+
+      <div class="actions">
+        <button class="btn-primary" id="saveBtn">Save Server Settings</button>
+        <button class="btn-secondary" id="loadOneBtn">Load Guild</button>
+      </div>
+      <div id="statusMsg" class="status"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+    const sbUrlInput = document.getElementById("sbUrl");
+    const sbKeyInput = document.getElementById("sbKey");
+    const guildIdInput = document.getElementById("guildId");
+    const guildNameInput = document.getElementById("guildName");
+    const logChannelInput = document.getElementById("logChannelId");
+    const defaultLangSelect = document.getElementById("defaultLang");
+    const hsinEnabledCheck = document.getElementById("hsinEnabled");
+    const shareEnabledCheck = document.getElementById("shareEnabled");
+    const statusMsg = document.getElementById("statusMsg");
+    const serversList = document.getElementById("serversList");
+
+    sbUrlInput.value = localStorage.getItem("xompiler_sb_url") || "";
+    sbKeyInput.value = localStorage.getItem("xompiler_sb_key") || "";
+
+    function setStatus(msg, cls = "") {
+      statusMsg.textContent = msg;
+      statusMsg.className = `status ${cls}`;
+    }
+
+    function getClient() {
+      const url = sbUrlInput.value.trim();
+      const key = sbKeyInput.value.trim();
+      if (!url || !key) {
+        setStatus("Enter both Supabase Project URL and Key first.", "err");
+        return null;
+      }
+      localStorage.setItem("xompiler_sb_url", url);
+      localStorage.setItem("xompiler_sb_key", key);
+      return createClient(url, key);
+    }
+
+    function populateForm(row) {
+      guildIdInput.value = row.guild_id || "";
+      guildNameInput.value = row.guild_name || "";
+      logChannelInput.value = row.log_channel_id || "";
+      defaultLangSelect.value = row.default_language || "python";
+      hsinEnabledCheck.checked = row.hsin_chat_enabled !== false;
+      shareEnabledCheck.checked = row.public_share_enabled !== false;
+    }
+
+    async function loadServers() {
+      const client = getClient();
+      if (!client) return;
+      setStatus("Loading servers from Supabase...", "warn");
+
+      const { data, error } = await client
+        .from("guild_settings")
+        .select("*")
+        .order("updated_at", { ascending: false });
+
+      if (error) {
+        setStatus(`Error: ${error.message}`, "err");
+        return;
+      }
+
+      serversList.innerHTML = "";
+      if (!data || data.length === 0) {
+        setStatus("Connected. No saved server configs yet—fill out Guild ID and click Save.", "ok");
+        return;
+      }
+
+      data.forEach((row) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip";
+        chip.textContent = row.guild_name ? `${row.guild_name} (${row.guild_id})` : row.guild_id;
+        chip.onclick = () => {
+          populateForm(row);
+          setStatus(`Loaded settings for ${row.guild_id}`, "ok");
+        };
+        serversList.appendChild(chip);
+      });
+
+      populateForm(data[0]);
+      setStatus(`Loaded ${data.length} server config(s).`, "ok");
+    }
+
+    async function loadSingleGuild() {
+      const client = getClient();
+      const gid = guildIdInput.value.trim();
+      if (!client || !gid) {
+        setStatus("Enter a Guild ID to load.", "err");
+        return;
+      }
+
+      const { data, error } = await client
+        .from("guild_settings")
+        .select("*")
+        .eq("guild_id", gid)
+        .maybeSingle();
+
+      if (error) {
+        setStatus(`Error: ${error.message}`, "err");
+        return;
+      }
+      if (!data) {
+        setStatus("No row found for that Guild ID yet. Saving will create it.", "warn");
+        return;
+      }
+
+      populateForm(data);
+      setStatus(`Loaded settings for Guild ${gid}.`, "ok");
+    }
+
+    async function saveSettings() {
+      const client = getClient();
+      const gid = guildIdInput.value.trim();
+      if (!client || !gid) {
+        setStatus("Guild ID is required.", "err");
+        return;
+      }
+
+      setStatus("Saving settings to Supabase...", "warn");
+      const payload = {
+        guild_id: gid,
+        guild_name: guildNameInput.value.trim() || null,
+        log_channel_id: logChannelInput.value.trim() || null,
+        default_language: defaultLangSelect.value,
+        hsin_chat_enabled: hsinEnabledCheck.checked,
+        public_share_enabled: shareEnabledCheck.checked,
+        updated_at: new Date().toISOString(),
+      };
+
+      const { error } = await client
+        .from("guild_settings")
+        .upsert(payload, { onConflict: "guild_id" });
+
+      if (error) {
+        setStatus(`Save failed: ${error.message}`, "err");
+        return;
+      }
+
+      setStatus(`Saved settings for Guild ${gid}! Bot picks changes up within ~30s.`, "ok");
+      loadServers();
+    }
+
+    document.getElementById("connectBtn").addEventListener("click", loadServers);
+    document.getElementById("loadOneBtn").addEventListener("click", loadSingleGuild);
+    document.getElementById("saveBtn").addEventListener("click", saveSettings);
+  </script>
+</body>
+</html>
+"""
+
+# --- 1. KEEP-ALIVE & DASHBOARD WEB SERVER FOR RENDER ---
 app = Flask(__name__)
 
 log = logging.getLogger('werkzeug')
@@ -62,6 +462,10 @@ log.setLevel(logging.ERROR)
 @app.route('/', methods=['GET', 'HEAD'])
 def home():
     return "Xompiler AI Bot is Online and Healthy!", 200
+
+@app.route('/dashboard', methods=['GET'])
+def dashboard():
+    return DASHBOARD_HTML, 200
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
@@ -169,14 +573,18 @@ async def on_message(message: discord.Message):
                 replied_msg = await message.channel.fetch_message(message.reference.message_id)
 
             if replied_msg.author.id == bot.user.id and "🦊 **Hsin:**" in replied_msg.content:
-                async with message.channel.typing():
-                    reply = await asyncio.to_thread(
-                        lambda: ask_hsin(message.author.name, message.content, replied_msg.content)
-                    )
-                    formatted_reply = f"🦊 **Hsin:**\n{reply}"
-                    if len(formatted_reply) > 1980:
-                        formatted_reply = formatted_reply[:1980] + "..."
-                    await message.reply(formatted_reply, mention_author=False)
+                cfg = get_guild_config(message.guild.id if message.guild else None)
+                if not cfg.get("hsin_chat_enabled", True):
+                    await message.reply("🌙 Hsin replies are turned off in this server's dashboard.", mention_author=False)
+                else:
+                    async with message.channel.typing():
+                        reply = await asyncio.to_thread(
+                            lambda: ask_hsin(message.author.name, message.content, replied_msg.content)
+                        )
+                        formatted_reply = f"🦊 **Hsin:**\n{reply}"
+                        if len(formatted_reply) > 1980:
+                            formatted_reply = formatted_reply[:1980] + "..."
+                        await message.reply(formatted_reply, mention_author=False)
         except Exception as e:
             print(f"⚠️ Hsin reply handler error: {e}")
 
@@ -279,6 +687,7 @@ class XompilerToolbarView(View):
         language: str = "python",
         sandbox_files: dict = None,
         input_data: str = "",
+        public_share_enabled: bool = True,
     ):
         super().__init__(timeout=None)
         self.response_text = response_text
@@ -289,8 +698,9 @@ class XompilerToolbarView(View):
         self.language = normalize_language(language)
         self.sandbox_files = dict(sandbox_files) if sandbox_files else {}
         self.input_data = input_data or ""
+        self.public_share_enabled = public_share_enabled
 
-        if self.is_flagged:
+        if self.is_flagged or not self.public_share_enabled:
             self.remove_item(self.share_button)
 
     @discord.ui.button(label="🌍 Share Publicly", style=discord.ButtonStyle.green, row=0, custom_id="xompiler_share")
@@ -399,16 +809,23 @@ async def send_execution_log(bot_instance, guild, user, code_text, stdin_text, r
     combined_text = f"{code_text}\n{result_text}"
     safety_tag = classify_content_safety(combined_text)
 
-    if not LOG_CHANNEL_ID or LOG_CHANNEL_ID == 0:
+    cfg = get_guild_config(guild.id if guild else None)
+    raw_log_id = cfg.get("log_channel_id")
+    try:
+        target_log_channel_id = int(raw_log_id) if raw_log_id else LOG_CHANNEL_ID
+    except ValueError:
+        target_log_channel_id = LOG_CHANNEL_ID
+
+    if not target_log_channel_id or target_log_channel_id == 0:
         return safety_tag
 
     try:
-        channel = bot_instance.get_channel(LOG_CHANNEL_ID)
+        channel = bot_instance.get_channel(target_log_channel_id)
         if not channel:
             try:
-                channel = await bot_instance.fetch_channel(LOG_CHANNEL_ID)
+                channel = await bot_instance.fetch_channel(target_log_channel_id)
             except Exception as ch_err:
-                print(f"⚠️ Could not fetch LOG_CHANNEL_ID: {ch_err}")
+                print(f"⚠️ Could not fetch log channel {target_log_channel_id}: {ch_err}")
                 return safety_tag
 
         member = user
@@ -669,6 +1086,8 @@ async def execute_and_render_code(
     )
 
     is_flagged = any(flag in safety_tag for flag in ["ABUSE", "VIOLENCE", "THREAT", "SEXUAL"])
+    guild_cfg = get_guild_config(interaction.guild.id if interaction.guild else None)
+    share_allowed = guild_cfg.get("public_share_enabled", True)
 
     if len(result) > 1500:
         result = result[:1500] + "\n...(Output truncated)"
@@ -683,6 +1102,7 @@ async def execute_and_render_code(
         language=lang,
         sandbox_files=merged_files,
         input_data=input_data,
+        public_share_enabled=share_allowed,
     )
 
     try:
@@ -779,7 +1199,8 @@ class LanguageSelectView(View):
 # --- 3. SLASH COMMANDS (/codebox, /profile, /chat) ---
 @bot.tree.command(name="codebox", description="Select a language and open the secure code editor")
 async def codebox(interaction: discord.Interaction):
-    view = LanguageSelectView(default_language="python")
+    cfg = get_guild_config(interaction.guild.id if interaction.guild else None)
+    view = LanguageSelectView(default_language=cfg.get("default_language", "python"))
     await interaction.response.send_message(
         "🧰 **Xompiler Codebox:** Choose a programming language below to open the code editor:",
         view=view,
@@ -837,6 +1258,11 @@ async def profile(
 @bot.tree.command(name="chat", description="Chat with Hsin, the Moon Fox")
 @discord.app_commands.describe(message="What do you want to say to Hsin?")
 async def chat_slash(interaction: discord.Interaction, message: str):
+    cfg = get_guild_config(interaction.guild.id if interaction.guild else None)
+    if not cfg.get("hsin_chat_enabled", True):
+        await interaction.response.send_message("🌙 Hsin `/chat` is currently disabled in this server.", ephemeral=True)
+        return
+
     await interaction.response.defer()
     try:
         reply = await asyncio.to_thread(lambda: ask_hsin(interaction.user.name, message))
