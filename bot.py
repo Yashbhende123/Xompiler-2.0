@@ -1,4 +1,5 @@
 import os
+import re
 import asyncio
 import logging
 import json
@@ -23,7 +24,34 @@ E2B_API_KEY = os.getenv("E2B_API_KEY")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 # --- CONFIGURE YOUR PRIVATE LOG CHANNEL ID HERE ---
-LOG_CHANNEL_ID = 1566318931864715395  # ⚠️ REPLACE WITH YOUR REAL DISCORD CHANNEL ID INTEGER
+LOG_CHANNEL_ID = 1566318931864715395
+
+# --- LANGUAGE CONFIGURATION ---
+LANG_CONFIG = {
+    "python": {"ext": ".py", "fence": "python", "label": "Python"},
+    "javascript": {"ext": ".js", "fence": "javascript", "label": "JavaScript"},
+    "c": {"ext": ".c", "fence": "c", "label": "C"},
+    "cpp": {"ext": ".cpp", "fence": "cpp", "label": "C++"},
+    "bash": {"ext": ".sh", "fence": "bash", "label": "Bash"},
+    "sql": {"ext": ".sql", "fence": "sql", "label": "SQL (SQLite)"},
+}
+
+def normalize_language(lang: str) -> str:
+    if not lang:
+        return "python"
+    cleaned = lang.strip().lower()
+    aliases = {
+        "py": "python",
+        "python3": "python",
+        "js": "javascript",
+        "node": "javascript",
+        "c++": "cpp",
+        "sh": "bash",
+        "shell": "bash",
+        "sqlite": "sql",
+    }
+    resolved = aliases.get(cleaned, cleaned)
+    return resolved if resolved in LANG_CONFIG else "python"
 
 # --- 1. KEEP-ALIVE WEB SERVER FOR RENDER ---
 app = Flask(__name__)
@@ -51,8 +79,8 @@ except Exception as e:
     ai_client = None
 
 intents = discord.Intents.default()
-intents.members = True          # Enable Server Members Intent in Discord Developer Portal
-intents.message_content = True  # Enable Message Content Intent in Discord Developer Portal
+intents.members = True
+intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # Your specific Server Guild ID for instant slash command sync
@@ -81,10 +109,10 @@ def save_snippets_to_disk(data):
 def ask_gemini(prompt_text: str) -> str:
     if not ai_client:
         return "AI features are currently unavailable (Missing API Key or Client Init Error)."
-    
+
     models_to_try = ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
     last_error = None
-    
+
     for model_name in models_to_try:
         try:
             response = ai_client.models.generate_content(
@@ -96,7 +124,7 @@ def ask_gemini(prompt_text: str) -> str:
         except Exception as e:
             last_error = e
             continue
-            
+
     return f"AI Error: Unable to generate response. Details: {str(last_error)}"
 
 # --- HSIN (MOON FOX) CHAT HELPER ---
@@ -117,7 +145,7 @@ def ask_hsin(user_name: str, message: str, previous_context: str = None) -> str:
             prompt = f"Your previous message was:\n{previous_context}\n\nUser ({user_name}) replied: {message}"
 
         response = ai_client.models.generate_content(
-            model="gemini-3.5-flash-lite",  # Faster for short chat replies
+            model="gemini-3.5-flash-lite",
             contents=prompt,
             config=genai.types.GenerateContentConfig(
                 system_instruction=HSIN_SYSTEM_PROMPT,
@@ -158,21 +186,20 @@ async def on_message(message: discord.Message):
 def classify_content_safety(text_content: str) -> str:
     lower_text = text_content.lower()
 
-    # Instant hardcoded word triggers
     sexual_words = ["sex", "nsfw", "porn", "nude", "dick", "pussy"]
     abuse_words = ["fuck", "motherfucker", "shit", "bitch", "cunt", "asshole", "kill", "die"]
 
     for word in sexual_words:
-        if word in lower_text:
+        if re.search(rf"\b{re.escape(word)}\b", lower_text):
             return "[SEXUAL/NSFW]"
 
     for word in abuse_words:
-        if word in lower_text:
+        if re.search(rf"\b{re.escape(word)}\b", lower_text):
             return "[ABUSE/HARASSMENT]"
 
     if not ai_client:
         return "[SAFE]"
-    
+
     try:
         response = ai_client.models.generate_content(
             model="gemini-3.5-flash",
@@ -242,15 +269,27 @@ class ModerationActionView(View):
 
 # --- INTERACTIVE TOOLBAR VIEW ---
 class XompilerToolbarView(View):
-    def __init__(self, response_text: str, plot_bytes: bytes = None, clean_code: str = "", author_name: str = "User", is_flagged: bool = False):
+    def __init__(
+        self,
+        response_text: str,
+        plot_bytes: bytes = None,
+        clean_code: str = "",
+        author_name: str = "User",
+        is_flagged: bool = False,
+        language: str = "python",
+        sandbox_files: dict = None,
+        input_data: str = "",
+    ):
         super().__init__(timeout=None)
         self.response_text = response_text
         self.plot_bytes = plot_bytes
         self.clean_code = clean_code
         self.author_name = author_name
         self.is_flagged = is_flagged
+        self.language = normalize_language(language)
+        self.sandbox_files = dict(sandbox_files) if sandbox_files else {}
+        self.input_data = input_data or ""
 
-        # Safely remove the share button if flagged
         if self.is_flagged:
             self.remove_item(self.share_button)
 
@@ -273,32 +312,43 @@ class XompilerToolbarView(View):
     async def fix_ai_button(self, interaction: discord.Interaction, button: Button):
         await interaction.response.defer(ephemeral=True)
         try:
-            msg = await interaction.followup.send("🤖 Xompiler AI is analyzing your error and debugging the code...", ephemeral=True, wait=True)
+            msg = await interaction.followup.send(
+                f"🤖 Xompiler AI is debugging your **{LANG_CONFIG[self.language]['label']}** code...",
+                ephemeral=True,
+                wait=True
+            )
 
+            fence = LANG_CONFIG[self.language]["fence"]
+            label = LANG_CONFIG[self.language]["label"]
             prompt = (
-                "You are an expert Python debugging assistant.\n"
-                "The following Python code produced an error or failed execution:\n"
-                f"```python\n{self.clean_code}\n```\n\n"
+                f"You are an expert {label} debugging assistant.\n"
+                f"The following {label} code produced an error or failed execution:\n"
+                f"```{fence}\n{self.clean_code}\n```\n\n"
                 f"Execution Output / Error:\n```\n{self.response_text}\n```\n\n"
-                "Fix the bug or error in the code. Return ONLY the corrected Python code inside a clean markdown code block (```python ... ```) without any conversational explanation."
+                f"Fix the bug or error in the code. Return ONLY the corrected {label} code inside a clean markdown code block (```{fence} ... ```) without any conversational explanation."
             )
 
             ai_response = await asyncio.to_thread(lambda: ask_gemini(prompt))
-            
+
             if "AI Error:" in ai_response:
-                fixed_code = "print('⚠️ Xompiler AI Error: Could not generate a fix (likely blocked by safety filters due to flagged terms).')"
+                fixed_code = "print('⚠️ Xompiler AI Error: Could not generate a fix.')" if self.language == "python" else "// ⚠️ Xompiler AI Error: Could not generate a fix."
             else:
                 fixed_code = ai_response
-                if "```python" in ai_response:
-                    parts = ai_response.split("```python")
-                    if len(parts) > 1:
-                        fixed_code = parts[1].split("```")[0].strip()
+                if f"```{fence}" in ai_response:
+                    parts = ai_response.split(f"```{fence}", 1)
+                    fixed_code = parts[1].split("```", 1)[0].strip()
                 elif "```" in ai_response:
-                    parts = ai_response.split("```")
-                    if len(parts) > 1:
-                        fixed_code = parts[1].split("```")[0].strip()
+                    parts = ai_response.split("```", 1)
+                    fixed_code = parts[1].split("```", 1)[0].strip()
 
-            await execute_and_render_code(interaction, fixed_code, {}, "", existing_msg=msg)
+            await execute_and_render_code(
+                interaction,
+                fixed_code,
+                self.sandbox_files,
+                self.input_data,
+                existing_msg=msg,
+                language=self.language,
+            )
 
         except Exception as e:
             try:
@@ -309,8 +359,10 @@ class XompilerToolbarView(View):
     @discord.ui.button(label="📥 Download File", style=discord.ButtonStyle.secondary, row=1, custom_id="xompiler_download")
     async def download_button(self, interaction: discord.Interaction, button: Button):
         try:
-            code_file = discord.File(io.BytesIO(self.clean_code.encode('utf-8')), filename="script.py")
-            await interaction.response.send_message("📥 Here is your downloadable script file:", file=code_file, ephemeral=True)
+            ext = LANG_CONFIG[self.language]["ext"]
+            filename = f"script{ext}"
+            code_file = discord.File(io.BytesIO(self.clean_code.encode('utf-8')), filename=filename)
+            await interaction.response.send_message(f"📥 Here is your downloadable `{filename}` file:", file=code_file, ephemeral=True)
         except Exception as e:
             await interaction.response.send_message(f"❌ Error downloading file: {e}", ephemeral=True)
 
@@ -319,15 +371,23 @@ class XompilerToolbarView(View):
         await interaction.response.defer(ephemeral=True)
         try:
             msg = await interaction.followup.send("🔄 Re-running your code snippet...", ephemeral=True, wait=True)
-            await execute_and_render_code(interaction, self.clean_code, {}, "", existing_msg=msg)
+            await execute_and_render_code(
+                interaction,
+                self.clean_code,
+                self.sandbox_files,
+                self.input_data,
+                existing_msg=msg,
+                language=self.language,
+            )
         except Exception:
             pass
 
     @discord.ui.button(label="🧹 Format Code", style=discord.ButtonStyle.secondary, row=1, custom_id="xompiler_format")
     async def format_button(self, interaction: discord.Interaction, button: Button):
         try:
+            fence = LANG_CONFIG[self.language]["fence"]
             formatted = textwrap.dedent(self.clean_code).strip()
-            formatted_box = f"🧹 **Formatted Clean Code:**\n```python\n{formatted}\n```"
+            formatted_box = f"🧹 **Formatted Clean Code ({LANG_CONFIG[self.language]['label']}):**\n```{fence}\n{formatted}\n```"
             if len(formatted_box) > 1950:
                 formatted_box = formatted_box[:1950] + "\n...(truncated)"
             await interaction.response.send_message(formatted_box, ephemeral=True)
@@ -335,13 +395,13 @@ class XompilerToolbarView(View):
             await interaction.response.send_message(f"❌ Formatting error: {e}", ephemeral=True)
 
 # --- PRIVATE AUDIT LOG HELPER ---
-async def send_execution_log(bot_instance, guild, user, code_text, stdin_text, result_text, exec_time):
+async def send_execution_log(bot_instance, guild, user, code_text, stdin_text, result_text, exec_time, language="python"):
     combined_text = f"{code_text}\n{result_text}"
     safety_tag = classify_content_safety(combined_text)
 
     if not LOG_CHANNEL_ID or LOG_CHANNEL_ID == 0:
         return safety_tag
-        
+
     try:
         channel = bot_instance.get_channel(LOG_CHANNEL_ID)
         if not channel:
@@ -365,19 +425,21 @@ async def send_execution_log(bot_instance, guild, user, code_text, stdin_text, r
         if is_flagged:
             alert_prefix = "🚨 **FLAGGED CONTENT DETECTED!**"
 
+        fence = LANG_CONFIG.get(language, LANG_CONFIG["python"])["fence"]
         log_content = (
             f"{alert_prefix}\n"
             f"🏷️ **Category Flag:** `{safety_tag}`\n"
+            f"🌐 **Language:** `{language}`\n"
             f"👤 **User:** `{user.name}` (`{user.id}`)\n"
             f"⏱️ **Execution Time:** `{exec_time:.4f}s`\n"
             f"📥 **Stdin Inputs:** `{stdin_text if stdin_text else 'None'}`\n"
-            f"💻 **Source Code:**\n```python\n{code_text[:800]}\n```\n"
+            f"💻 **Source Code:**\n```{fence}\n{code_text[:800]}\n```\n"
             f"📊 **Output / Result:**\n```ansi\n{result_text[:1000]}\n```"
         )
-        
+
         mod_view = ModerationActionView(member) if isinstance(member, discord.Member) else None
         await channel.send(log_content, view=mod_view)
-        
+
         return safety_tag
     except Exception as e:
         print(f"⚠️ Failed to send execution log: {e}")
@@ -392,33 +454,40 @@ async def on_ready():
     except Exception as e:
         print(f"⚠️ Failed to sync slash commands: {e}")
 
-# --- PRE-FLIGHT AST SECURITY GUARDRAIL ---
-def security_scan(code: str):
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return None 
+# --- PRE-FLIGHT SECURITY GUARDRAIL ---
+def security_scan(code: str, language: str = "python"):
+    lang = normalize_language(language)
+    if lang == "python":
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return None
 
-    forbidden_modules = {'subprocess', 'ctypes', 'multiprocessing'}
-    forbidden_funcs = {'eval', 'exec'}
+        forbidden_modules = {'subprocess', 'ctypes', 'multiprocessing'}
+        forbidden_funcs = {'eval', 'exec'}
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name in forbidden_modules:
-                    return f"🔒 **Security Guardrail Violation:** Importing restricted module `{alias.name}` is blocked for safety."
-        elif isinstance(node, ast.ImportFrom):
-            if node.module in forbidden_modules:
-                return f"🔒 **Security Guardrail Violation:** Importing from restricted module `{node.module}` is blocked."
-        elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in forbidden_funcs:
-                return f"🔒 **Security Guardrail Violation:** Use of built-in function `{node.func.id}()` is restricted."
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in forbidden_modules:
+                        return f"🔒 **Security Guardrail Violation:** Importing restricted module `{alias.name}` is blocked for safety."
+            elif isinstance(node, ast.ImportFrom):
+                if node.module in forbidden_modules:
+                    return f"🔒 **Security Guardrail Violation:** Importing from restricted module `{node.module}` is blocked."
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in forbidden_funcs:
+                    return f"🔒 **Security Guardrail Violation:** Use of built-in function `{node.func.id}()` is restricted."
+    elif lang in ("c", "cpp"):
+        blocked_c_patterns = [r"\bsystem\s*\(", r"\bpopen\s*\(", r"\bexec[lv][pe]?\s*\("]
+        for pat in blocked_c_patterns:
+            if re.search(pat, code):
+                return "🔒 **Security Guardrail Violation:** Process/shell execution calls in C/C++ are blocked for safety."
     return None
 
 # --- MULTI-FILE PROJECT PARSER ---
-def parse_multi_file_code(raw_code: str):
+def parse_multi_file_code(raw_code: str, default_main: str = "main.py"):
     files = {}
-    current_file = "main.py"
+    current_file = default_main
     current_lines = []
 
     for line in raw_code.splitlines():
@@ -430,18 +499,65 @@ def parse_multi_file_code(raw_code: str):
             current_file = stripped.split(":", 1)[1].strip()
         else:
             current_lines.append(line)
-    
+
     if current_lines or not files:
         files[current_file] = "\n".join(current_lines).strip()
 
-    main_code = files.get("main.py", list(files.values())[0] if files else raw_code)
-    sandbox_files = {fname: content for fname, content in files.items() if fname != "main.py"}
-    
+    main_code = files.get(default_main, list(files.values())[0] if files else raw_code)
+    sandbox_files = {fname: content for fname, content in files.items() if fname != default_main}
+
     return main_code, sandbox_files
 
+# --- LANGUAGE RUNNER INSIDE E2B SANDBOX ---
+def run_by_language(sandbox, language: str, code: str, input_data: str):
+    lang = normalize_language(language)
+
+    if lang == "javascript":
+        return sandbox.run_code(code, language="javascript")
+
+    if lang == "bash":
+        return sandbox.run_code(code, language="bash")
+
+    if lang in ("c", "cpp"):
+        src_file = "main.c" if lang == "c" else "main.cpp"
+        compiler = "gcc" if lang == "c" else "g++"
+        sandbox.files.write(src_file, code)
+        sandbox.files.write("stdin.txt", input_data or "")
+        cmd = f"{compiler} {src_file} -O2 -o /tmp/prog && /tmp/prog < stdin.txt"
+        return sandbox.run_code(cmd, language="bash")
+
+    if lang == "sql":
+        sandbox.files.write("query.sql", code)
+        runner = (
+            "import sqlite3\n"
+            "conn = sqlite3.connect(':memory:')\n"
+            "cur = conn.cursor()\n"
+            "with open('query.sql', 'r', encoding='utf-8') as f:\n"
+            "    sql = f.read()\n"
+            "for stmt in [s.strip() for s in sql.split(';') if s.strip()]:\n"
+            "    cur.execute(stmt)\n"
+            "    if cur.description:\n"
+            "        cols = [d[0] for d in cur.description]\n"
+            "        print(' | '.join(cols))\n"
+            "        for row in cur.fetchall():\n"
+            "            print(' | '.join(str(x) for x in row))\n"
+            "conn.commit()\n"
+        )
+        return sandbox.run_code(runner, language="python")
+
+    return sandbox.run_code(code, language="python")
+
 # --- CORE EXECUTION & MATPLOTLIB CAPTURE ENGINE ---
-async def execute_and_render_code(interaction: discord.Interaction, raw_code: str, sandbox_files: dict, input_data: str, existing_msg: discord.WebhookMessage = None):
-    security_error = security_scan(raw_code)
+async def execute_and_render_code(
+    interaction: discord.Interaction,
+    raw_code: str,
+    sandbox_files: dict,
+    input_data: str,
+    existing_msg: discord.WebhookMessage = None,
+    language: str = "python",
+):
+    lang = normalize_language(language)
+    security_error = security_scan(raw_code, lang)
     if security_error:
         if existing_msg:
             await existing_msg.edit(content=security_error)
@@ -449,48 +565,57 @@ async def execute_and_render_code(interaction: discord.Interaction, raw_code: st
             await interaction.followup.send(security_error, ephemeral=True)
         return
 
-    main_code, parsed_files = parse_multi_file_code(raw_code)
-    sandbox_files.update(parsed_files)
+    default_main = f"main{LANG_CONFIG[lang]['ext']}"
+    main_code, parsed_files = parse_multi_file_code(raw_code, default_main=default_main)
+    merged_files = dict(sandbox_files or {})
+    merged_files.update(parsed_files)
 
-    matplotlib_wrapper = (
-        "import sys\n"
-        "try:\n"
-        "    import matplotlib\n"
-        "    matplotlib.use('Agg')\n"
-        "    import matplotlib.pyplot as plt\n"
-        "except ImportError:\n"
-        "    pass\n\n"
-    )
+    code_to_run = main_code
+    if lang == "python":
+        matplotlib_wrapper = (
+            "import sys\n"
+            "try:\n"
+            "    import matplotlib\n"
+            "    matplotlib.use('Agg')\n"
+            "    import matplotlib.pyplot as plt\n"
+            "except ImportError:\n"
+            "    pass\n\n"
+        )
 
-    if input_data or "input(" in main_code:
-        main_code = (
-            "from io import StringIO\n"
-            f"_inputs = {repr(input_data)}.split()\n"
-            "_input_iter = iter(_inputs)\n"
-            "def custom_input(prompt=''):\n"
-            "    print(prompt, end='')\n"
-            "    try:\n"
-            "        return next(_input_iter)\n"
-            "    except StopIteration:\n"
-            "        return ''\n"
-            "__builtins__.input = custom_input\n\n"
-        ) + main_code
+        if input_data or "input(" in main_code:
+            main_code_with_input = (
+                f"_inputs = {repr(input_data.splitlines())}\n"
+                "_input_iter = iter(_inputs)\n"
+                "def custom_input(prompt=''):\n"
+                "    print(prompt, end='')\n"
+                "    try:\n"
+                "        return next(_input_iter)\n"
+                "    except StopIteration:\n"
+                "        return ''\n"
+                "__builtins__.input = custom_input\n\n"
+            ) + main_code
+        else:
+            main_code_with_input = main_code
 
-    full_code = matplotlib_wrapper + main_code + (
-        "\n\n# Xompiler Matplotlib Auto-Capture\n"
-        "try:\n"
-        "    import matplotlib.pyplot as plt\n"
-        "    if plt.get_fignums():\n"
-        "        plt.savefig('xompiler_plot.png', bbox_inches='tight', dpi=150)\n"
-        "        plt.close('all')\n"
-        "except Exception:\n"
-        "    pass\n"
-    )
+        code_to_run = matplotlib_wrapper + main_code_with_input + (
+            "\n\n# Xompiler Matplotlib Auto-Capture\n"
+            "try:\n"
+            "    import matplotlib.pyplot as plt\n"
+            "    if plt.get_fignums():\n"
+            "        plt.savefig('xompiler_plot.png', bbox_inches='tight', dpi=150)\n"
+            "        plt.close('all')\n"
+            "except Exception:\n"
+            "    pass\n"
+        )
 
     if existing_msg:
         msg = existing_msg
     else:
-        msg = await interaction.followup.send(f"⏱️ Executing code privately for **{interaction.user.name}**...", ephemeral=True, wait=True)
+        msg = await interaction.followup.send(
+            f"⏱️ Executing **{LANG_CONFIG[lang]['label']}** privately for **{interaction.user.name}**...",
+            ephemeral=True,
+            wait=True
+        )
 
     def run_sandbox():
         output_lines = []
@@ -499,13 +624,13 @@ async def execute_and_render_code(interaction: discord.Interaction, raw_code: st
         elapsed_time = 0.0
         try:
             with Sandbox.create() as sandbox:
-                for filename, content in sandbox_files.items():
+                for filename, content in merged_files.items():
                     sandbox.files.write(filename, content)
 
                 t0 = time.time()
-                execution = sandbox.run_code(full_code)
+                execution = run_by_language(sandbox, lang, code_to_run, input_data)
                 elapsed_time = time.time() - t0
-                
+
                 if execution.logs.stdout:
                     output_lines.extend(execution.logs.stdout)
                 if execution.logs.stderr:
@@ -513,25 +638,25 @@ async def execute_and_render_code(interaction: discord.Interaction, raw_code: st
                 if execution.error:
                     tb_lines = "".join(execution.error.traceback) if execution.error.traceback else ""
                     output_lines.append(f"\n⚠️ Runtime Error:\n{execution.error.name}: {execution.error.value}\n{tb_lines}")
-                
+
                 if not output_lines:
                     output_lines.append("✅ Code executed successfully with no output.")
 
-                try:
-                    if sandbox.files.exists("xompiler_plot.png"):
-                        plot_bytes = sandbox.files.read("xompiler_plot.png", format="bytes")
-                except Exception:
-                    pass
+                if lang == "python":
+                    try:
+                        if sandbox.files.exists("xompiler_plot.png"):
+                            plot_bytes = sandbox.files.read("xompiler_plot.png", format="bytes")
+                    except Exception:
+                        pass
 
         except Exception as e:
             elapsed_time = time.time() - start_time
             output_lines.append(f"❌ Sandbox Connection Error: {str(e)}")
-        
+
         return "\n".join(output_lines), elapsed_time, plot_bytes
 
     result, exec_time, plot_data = await asyncio.to_thread(run_sandbox)
 
-    # Dispatch to private audit log channel and retrieve content safety tag
     safety_tag = await send_execution_log(
         bot_instance=interaction.client,
         guild=interaction.guild,
@@ -539,7 +664,8 @@ async def execute_and_render_code(interaction: discord.Interaction, raw_code: st
         code_text=raw_code,
         stdin_text=input_data,
         result_text=result,
-        exec_time=exec_time
+        exec_time=exec_time,
+        language=lang,
     )
 
     is_flagged = any(flag in safety_tag for flag in ["ABUSE", "VIOLENCE", "THREAT", "SEXUAL"])
@@ -547,8 +673,17 @@ async def execute_and_render_code(interaction: discord.Interaction, raw_code: st
     if len(result) > 1500:
         result = result[:1500] + "\n...(Output truncated)"
 
-    response_text = f"📊 **Execution Output ({exec_time:.4f}s):**\n```ansi\n{result}\n```"
-    toolbar_view = XompilerToolbarView(response_text, plot_data, main_code, interaction.user.name, is_flagged=is_flagged)
+    response_text = f"📊 **Execution Output ({LANG_CONFIG[lang]['label']} • {exec_time:.4f}s):**\n```ansi\n{result}\n```"
+    toolbar_view = XompilerToolbarView(
+        response_text,
+        plot_data,
+        main_code,
+        interaction.user.name,
+        is_flagged=is_flagged,
+        language=lang,
+        sandbox_files=merged_files,
+        input_data=input_data,
+    )
 
     try:
         if hasattr(msg, 'edit'):
@@ -572,8 +707,15 @@ async def execute_and_render_code(interaction: discord.Interaction, raw_code: st
 
 # --- INTERACTIVE MULTI-LINE CODEBOX MODAL ---
 class CodeBoxModal(Modal, title="Xompiler AI - Secure Codebox"):
+    language_input = TextInput(
+        label="Language (python, javascript, c, cpp, bash, sql)",
+        style=discord.TextStyle.short,
+        default="python",
+        required=False,
+        max_length=20
+    )
     code_input = TextInput(
-        label="Python Code",
+        label="Source Code",
         style=discord.TextStyle.paragraph,
         placeholder="print('Hello, Xompiler!')",
         required=True,
@@ -589,23 +731,51 @@ class CodeBoxModal(Modal, title="Xompiler AI - Secure Codebox"):
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        msg = await interaction.followup.send("⏱️ Initializing secure sandbox and executing...", ephemeral=True, wait=True)
+        lang = normalize_language(self.language_input.value)
+        msg = await interaction.followup.send(
+            f"⏱️ Initializing secure sandbox for **{LANG_CONFIG[lang]['label']}**...",
+            ephemeral=True,
+            wait=True
+        )
 
         code_text = self.code_input.value.strip()
-        
         if code_text.startswith("```"):
             lines = code_text.splitlines()
             if len(lines) >= 2:
                 lines = lines[1:-1] if lines[-1].startswith("```") else lines[1:]
                 code_text = "\n".join(lines)
 
-        await execute_and_render_code(interaction, code_text, {}, self.stdin_input.value or "", existing_msg=msg)
+        await execute_and_render_code(
+            interaction,
+            code_text,
+            {},
+            self.stdin_input.value or "",
+            existing_msg=msg,
+            language=lang,
+        )
 
 # --- 3. SLASH COMMANDS (/run, /profile, /codebox, /chat) ---
-@bot.tree.command(name="run", description="Execute code quickly")
-@discord.app_commands.describe(code="Your Python code to execute")
-async def run_slash(interaction: discord.Interaction, code: str):
-    await interaction.response.send_message("⏱️ Initializing secure sandbox and executing...", ephemeral=True)
+@bot.tree.command(name="run", description="Execute code quickly across multiple languages")
+@discord.app_commands.describe(
+    code="Your source code to execute",
+    language="Programming language (defaults to Python)",
+    stdin="Optional program inputs"
+)
+@discord.app_commands.choices(language=[
+    discord.app_commands.Choice(name=v["label"], value=k)
+    for k, v in LANG_CONFIG.items()
+])
+async def run_slash(
+    interaction: discord.Interaction,
+    code: str,
+    language: discord.app_commands.Choice[str] = None,
+    stdin: str = None,
+):
+    lang = normalize_language(language.value if language else "python")
+    await interaction.response.send_message(
+        f"⏱️ Initializing secure sandbox for **{LANG_CONFIG[lang]['label']}**...",
+        ephemeral=True
+    )
     msg = await interaction.original_response()
     code_text = code.strip()
     if code_text.startswith("```"):
@@ -613,22 +783,29 @@ async def run_slash(interaction: discord.Interaction, code: str):
         if len(lines) >= 2:
             lines = lines[1:-1] if lines[-1].startswith("```") else lines[1:]
             code_text = "\n".join(lines)
-    await execute_and_render_code(interaction, code_text, {}, "", existing_msg=msg)
+    await execute_and_render_code(
+        interaction,
+        code_text,
+        {},
+        stdin or "",
+        existing_msg=msg,
+        language=lang,
+    )
 
-@bot.tree.command(name="profile", description="Privately execute code with multi-file and AST guardrails")
+@bot.tree.command(name="profile", description="Privately execute code with multi-file and guardrails")
 @discord.app_commands.describe(
     code="Your Python source code",
     file="Optional source file (.py or .txt)",
     stdin="Program inputs (e.g. yash 21)"
 )
 async def profile(
-    interaction: discord.Interaction, 
-    code: str = None, 
+    interaction: discord.Interaction,
+    code: str = None,
     file: discord.Attachment = None,
     stdin: str = None
 ):
     await interaction.response.defer(ephemeral=True)
-    
+
     try:
         clean_code = ""
         sandbox_files = {}
@@ -658,7 +835,7 @@ async def profile(
             await interaction.followup.send("❌ Please provide some code or upload a file to execute!", ephemeral=True)
             return
 
-        await execute_and_render_code(interaction, clean_code, sandbox_files, stdin or "")
+        await execute_and_render_code(interaction, clean_code, sandbox_files, stdin or "", language="python")
 
     except Exception as e:
         await interaction.followup.send(f"❌ Critical execution error: `{str(e)}`", ephemeral=True)
