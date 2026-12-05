@@ -1,5 +1,6 @@
-discord.py
-e2b-code-interpreter
-python-dotenv
-flask
-google-genai
+discord.py>=2.3.2
+flask>=3.0.0
+e2b-code-interpreter>=1.0.0
+google-genai>=1.0.0
+python-dotenv>=1.0.0
+supabase>=2.0.0
